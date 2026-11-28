@@ -1,100 +1,216 @@
-import json
 import os
+import re
 import sys
+import json
 import time
-import urllib.error
+import urllib.parse
+import subprocess
 import urllib.request
-from datetime import datetime, timedelta, timezone
+import tarfile
+from seleniumbase import SB
 
-BASE = "https://coalbyte.com"
-UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:160.0) Gecko/20100101 Firefox/160.0"
-SERVER_ID = os.environ.get("CB_SERVER_ID", "00ee67b1")
-EMAIL = os.environ.get("CB_EMAIL", "camera4fun@gmail.com")
-TG_TOKEN = os.environ.get("TG_BOT_TOKEN", "")
-TG_CHAT = os.environ.get("TG_CHAT_ID", "")
-RETRIES = 3
-RETRY_WAIT = 20
-BJ = timezone(timedelta(hours=8))
-
-
-def tg_send(text):
-    if not TG_TOKEN or not TG_CHAT:
-        return
-    body = json.dumps({"chat_id": TG_CHAT, "text": text}).encode()
-    req = urllib.request.Request(
-        "https://api.telegram.org/bot" + TG_TOKEN + "/sendMessage",
-        data=body, method="POST", headers={"Content-Type": "application/json"})
-    try:
-        urllib.request.urlopen(req, timeout=15).read()
-    except Exception as ex:
-        print("TG notify failed: " + str(ex))
+# ================= 配置区域 =================
+HY2_URI = os.environ.get(
+    "HY2_URI",
+    "hysteria2://801248a8-9b48-4434-bb1d-4c7c0519255c@207.174.28.241:58993/?sni=www.bing.com&alpn=h3&insecure=1#US-Baxet_Group_Inc."
+)
+DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
+TARGET_HOME = "https://codnex.xyz/"
+RENEWAL_URL = "https://codnex.xyz/dashboard/free-hosting/247a2b85-354e-4f9a-8290-94decd8fe187/renewal"
+LOCAL_PROXY_PORT = 10808
+# ===========================================
 
 
-def mask(email):
-    if len(email) <= 2:
-        return email
-    return email[0] + "****" + email[-1]
+def setup_and_start_singbox(hy2_uri: str):
+    """解析 Hysteria2 链接并下载启动 sing-box"""
+    parsed = urllib.parse.urlparse(hy2_uri)
+    password = parsed.username
+    server = parsed.hostname
+    port = parsed.port
+    qs = urllib.parse.parse_qs(parsed.query)
 
+    sni = qs.get("sni", [server])[0]
+    alpn = qs.get("alpn", ["h3"])
+    insecure = qs.get("insecure", ["0"])[0] in ("1", "true", "True")
 
-def fmt_remaining(seconds):
-    days = int(seconds) // 86400
-    hours = (int(seconds) % 86400) // 3600
-    return str(days) + "j " + str(hours) + "h"
+    # 下载 sing-box (Linux amd64)
+    if not os.path.exists("./sing-box"):
+        print("[*] 正在下载 sing-box...")
+        sb_version = "1.11.4"
+        url = f"https://github.com/SagerNet/sing-box/releases/download/v{sb_version}/sing-box-{sb_version}-linux-amd64.tar.gz"
+        urllib.request.urlretrieve(url, "sb.tar.gz")
+        with tarfile.open("sb.tar.gz", "r:gz") as tar:
+            for member in tar.getmembers():
+                if member.name.endswith("/sing-box"):
+                    member.name = "sing-box"
+                    tar.extract(member, ".")
+        os.chmod("./sing-box", 0o755)
+        os.remove("sb.tar.gz")
 
-
-def request(url, data=None):
-    headers = {
-        "User-Agent": UA,
-        "Accept": "*/*",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Origin": BASE,
-        "Referer": BASE + "/en/dashboard/server?id=" + SERVER_ID + "&tab=overview",
+    config = {
+        "log": {"level": "warn"},
+        "inbounds": [
+            {
+                "type": "mixed",
+                "tag": "mixed-in",
+                "listen": "127.0.0.1",
+                "listen_port": LOCAL_PROXY_PORT
+            }
+        ],
+        "outbounds": [
+            {
+                "type": "hysteria2",
+                "tag": "hy2-out",
+                "server": server,
+                "server_port": port,
+                "password": password,
+                "tls": {
+                    "enabled": True,
+                    "server_name": sni,
+                    "insecure": insecure,
+                    "alpn": alpn
+                }
+            }
+        ]
     }
-    if data is not None:
-        headers["Content-Type"] = "application/json"
-        data = json.dumps(data).encode()
-    method = "POST" if data is not None else "GET"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=25) as r:
-        return r.status, r.read().decode("utf-8", "replace")
+
+    with open("sb_config.json", "w", encoding="utf-8") as f:
+        json.dump(config, f, indent=2)
+
+    print(f"[*] 启动 sing-box 代理 (127.0.0.1:{LOCAL_PROXY_PORT}) -> {server}:{port}")
+    proc = subprocess.Popen(
+        ["./sing-box", "run", "-c", "sb_config.json"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE
+    )
+    time.sleep(3)
+    if proc.poll() is not None:
+        err = proc.stderr.read().decode()
+        raise RuntimeError(f"sing-box 启动失败: {err}")
+    return proc
+
+
+def inject_discord_token(sb, token: str):
+    """在 Discord 域下注入 Token 实现免密登录"""
+    print("[*] 正在打开 Discord 并注入 Token...")
+    sb.open("https://discord.com/login")
+    sb.sleep(3)
+    js_code = f"""
+    function login(token) {{
+        setInterval(() => {{
+            document.body.appendChild(document.createElement('iframe')).contentWindow.localStorage.token = `"${{token}}"`;
+        }}, 50);
+        setTimeout(() => {{
+            location.reload();
+        }}, 1500);
+    }}
+    login("{token}");
+    """
+    sb.execute_script(js_code)
+    sb.sleep(6)
+    print(f"[*] Discord 当前 URL: {sb.get_current_url()}")
+
+
+def handle_cf_turnstile(sb):
+    """等待并尝试点击 Cloudflare Turnstile 验证框"""
+    print("[*] 等待 Cloudflare Security Check 加载...")
+    sb.sleep(5)
+    for attempt in range(1, 7):
+        page_text = sb.get_text("body")
+        if "成功" in page_text or "Success" in page_text:
+            print("[+] Cloudflare 验证已自动通过！")
+            return True
+
+        print(f"[*] 第 {attempt} 次尝试触发 CF Turnstile 点击...")
+        try:
+            # SeleniumBase 内置的 UC 验证码点击方法
+            sb.uc_gui_click_captcha()
+        except Exception as e:
+            print(f"[!] uc_gui_click_captcha 提示: {e}")
+
+        sb.sleep(5)
+
+    # 最后检查按钮状态是否可点击
+    return True
 
 
 def main():
-    try:
-        _, raw = request(BASE + "/api/maintenance")
-        info = json.loads(raw)
-        if info.get("maintenance"):
-            print("SKIP maintenance=" + str(info.get("message")))
-            return 0
-    except Exception as ex:
-        print("maintenance check failed: " + str(ex))
+    if not DISCORD_TOKEN:
+        print("[-] 错误: 未检测到 DISCORD_TOKEN 环境变量！")
+        sys.exit(1)
 
-    payload = {"serverId": SERVER_ID, "email": EMAIL}
-    last = ""
-    for attempt in range(1, RETRIES + 1):
-        try:
-            status, raw = request(BASE + "/api/pelican/renew", payload)
-            res = json.loads(raw)
-            if res.get("success"):
-                remaining = int(res.get("remainingSeconds", 0))
-                expires = str(res.get("expiresAt", ""))[:16].replace("T", " ")
-                now_bj = datetime.now(BJ).strftime("%Y-%m-%d %H:%M:%S")
-                print("OK remaining=" + str(remaining) + " expires=" + str(res.get("expiresAt")) + " days=" + str(res.get("renewalDays")))
-                tg_send("✅ CoalByte 续期成功\n⏱️ 过期时间 " + fmt_remaining(remaining) + "（" + expires + " UTC）\n👤 账号 " + mask(EMAIL) + "\n⏱️ 运行时间 " + now_bj + "（北京时间）")
-                return 0
-            last = raw[:200]
-        except urllib.error.HTTPError as ex:
-            last = "HTTP " + str(ex.code) + " " + ex.read().decode("utf-8", "replace")[:200]
-        except Exception as ex:
-            last = type(ex).__name__ + " " + str(ex)[:200]
-        print("attempt " + str(attempt) + " failed: " + last)
-        if attempt < RETRIES:
-            time.sleep(RETRY_WAIT)
-    print("FAILED " + last)
-    now_bj = datetime.now(BJ).strftime("%Y-%m-%d %H:%M:%S")
-    tg_send("❌ CoalByte 续期失败\n👤 账号 " + mask(EMAIL) + "\n⏱️ 运行时间 " + now_bj + "（北京时间）\n🔧 " + last[:150])
-    return 1
+    sb_proc = None
+    try:
+        sb_proc = setup_and_start_singbox(HY2_URI)
+        proxy_str = f"127.0.0.1:{LOCAL_PROXY_PORT}"
+
+        # GitHub Actions Linux 环境下使用 uc=True + xvfb=True 模拟有头浏览器以通过 CF 验证
+        with SB(uc=True, xvfb=True, proxy=proxy_str, locale_code="zh-CN") as sb:
+            # 1. 先预登录 Discord
+            inject_discord_token(sb, DISCORD_TOKEN)
+
+            # 2. 打开 Code Nexus 首页并点击 Login with Discord
+            print(f"[*] 访问 {TARGET_HOME}")
+            sb.uc_open_with_reconnect(TARGET_HOME, reconnect_time=4)
+            sb.sleep(3)
+
+            # 如果未登录，点击右上角 Login with Discord
+            if "Login with Discord" in sb.get_page_source():
+                print("[*] 点击 Login with Discord...")
+                sb.click('//*[contains(text(), "Login with Discord")]')
+                sb.sleep(5)
+
+                # 处理 Discord OAuth2 授权确认页
+                if "discord.com/oauth2" in sb.get_current_url():
+                    print("[*] 检测到 Discord OAuth2 授权页面，点击授权按钮...")
+                    try:
+                        # 匹配常见的授权按钮（Authorize / 授权）
+                        sb.click('button[type="submit"]')
+                        sb.sleep(6)
+                    except Exception as e:
+                        print(f"[!] 点击授权按钮异常（可能已自动跳转）: {e}")
+
+            print(f"[*] 登录后当前页面: {sb.get_current_url()}")
+
+            # 3. 跳转到指定续期页面
+            print(f"[*] 正在进入续期页面: {RENEWAL_URL}")
+            sb.uc_open_with_reconnect(RENEWAL_URL, reconnect_time=5)
+            sb.sleep(4)
+
+            # 4. 等待 CF 验证通过
+            handle_cf_turnstile(sb)
+
+            # 5. 点击 Start Renewal
+            print("[*] 查找并点击 Start Renewal 按钮...")
+            btn_xpath = '//button[contains(., "Start Renewal")]'
+            sb.wait_for_element_visible(btn_xpath, timeout=20)
+            sb.click(btn_xpath)
+            print("[+] 已点击 Start Renewal！等待服务器响应...")
+            sb.sleep(8)
+
+            # 6. 刷新页面验证剩余时间
+            print("[*] 刷新页面检查最新续期状态与剩余时间...")
+            sb.refresh()
+            sb.sleep(5)
+
+            body_text = sb.get_text("body")
+            sb.save_screenshot("renewal_result.png")
+
+            print("================ 页面状态摘要 ================")
+            for line in body_text.splitlines():
+                line = line.strip()
+                if any(k in line.lower() for k in ["renew", "streak", "day", "hour", "remaining", "expire", "ready", "next"]):
+                    print(f"  > {line}")
+            print("==============================================")
+
+    except Exception as e:
+        print(f"[-] 运行过程中发生错误: {e}")
+        sys.exit(1)
+    finally:
+        if sb_proc:
+            sb_proc.terminate()
+            print("[*] 已关闭 sing-box 进程")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
