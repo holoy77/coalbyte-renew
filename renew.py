@@ -12,7 +12,8 @@ from seleniumbase import SB
 HY2_URI = os.environ.get("HY2_URI", "").strip().strip('"').strip("'")
 DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN", "").strip().strip('"').strip("'")
 TARGET_HOME = "https://codnex.xyz/"
-RENEWAL_URL = "https://codnex.xyz/dashboard/free-hosting/247a2b85-354e-4f9a-8290-94decd8fe187/renewal"
+OVERVIEW_URL = "https://codnex.xyz/dashboard/free-hosting/247a2b85-354e-4f9a-8290-94decd8fe187"
+RENEWAL_URL = f"{OVERVIEW_URL}/renewal"
 LOCAL_PROXY_PORT = 10808
 # ===========================================
 
@@ -104,8 +105,16 @@ def verify_proxy(port: int):
         raise RuntimeError(f"sing-box 代理测试失败，无法访问外网: {e}")
 
 
+def get_clean_text(sb) -> str:
+    """获取页面纯可见文本（排除 noscript HTML 源码）"""
+    try:
+        return sb.execute_script("(() => (document.body ? document.body.innerText : ''))()") or ""
+    except Exception:
+        return ""
+
+
 def scroll_all_containers(sb):
-    """滚动页面及所有内部滚动容器到底部（用于解锁 Discord OAuth2 授权按钮）"""
+    """滚动页面及所有内部滚动容器到底部"""
     js = """
     (() => {
         window.scrollTo(0, document.body.scrollHeight);
@@ -124,28 +133,25 @@ def scroll_all_containers(sb):
         pass
 
 
-def get_visible_buttons_info(sb) -> list:
-    """获取当前页面所有可见按钮的文本与禁用状态，便于排查"""
+def get_cf_turnstile_token_len(sb) -> int:
+    """检查 Cloudflare Turnstile 是否已生成有效验证 Token"""
     js = """
     (() => {
-        const res = [];
-        const els = Array.from(document.querySelectorAll('a, button, [role="button"]'));
+        const els = document.querySelectorAll(
+            'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
+        );
         for (const el of els) {
-            const rect = el.getBoundingClientRect();
-            const text = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ');
-            if (rect.width > 0 && rect.height > 0 && text) {
-                const isDisabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true';
-                res.push(`${text} [disabled=${isDisabled}]`);
+            if (el.value && el.value.trim().length > 20) {
+                return el.value.trim().length;
             }
         }
-        return JSON.stringify(res);
+        return 0;
     })()
     """
     try:
-        raw = sb.execute_script(js)
-        return json.loads(raw) if raw else []
+        return int(sb.execute_script(js) or 0)
     except Exception:
-        return []
+        return 0
 
 
 def click_by_text(sb, texts: list, timeout: int = 15, require_enabled: bool = False, auto_scroll: bool = False) -> bool:
@@ -164,7 +170,12 @@ def click_by_text(sb, texts: list, timeout: int = 15, require_enabled: bool = Fa
                 if (text.toLowerCase().includes(target.toLowerCase())) {{
                     const rect = el.getBoundingClientRect();
                     const style = window.getComputedStyle(el);
-                    const isDisabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true' || style.pointerEvents === 'none';
+                    const opacity = parseFloat(style.opacity || '1');
+                    const isDisabled = Boolean(el.disabled)
+                        || el.getAttribute('aria-disabled') === 'true'
+                        || style.pointerEvents === 'none'
+                        || style.cursor === 'not-allowed'
+                        || opacity < 0.7;
                     if (rect.width > 0 && rect.height > 0 && (!requireEnabled || !isDisabled)) {{
                         el.scrollIntoView({{block: 'center'}});
                         el.click();
@@ -188,32 +199,6 @@ def click_by_text(sb, texts: list, timeout: int = 15, require_enabled: bool = Fa
             print(f"[!] 元素定位重试中: {e}")
         sb.sleep(1)
     return False
-
-
-def is_button_enabled(sb, target_text: str) -> bool:
-    """检查指定文本的按钮是否已解锁可点击"""
-    target_json = json.dumps(target_text, ensure_ascii=False)
-    js = f"""
-    (() => {{
-        const target = {target_json}.toLowerCase();
-        const els = Array.from(document.querySelectorAll('button, a, [role="button"]'));
-        for (const el of els) {{
-            const text = (el.innerText || el.textContent || '').trim().toLowerCase();
-            if (text.includes(target)) {{
-                const rect = el.getBoundingClientRect();
-                const isDisabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true';
-                if (rect.width > 0 && rect.height > 0 && !isDisabled) {{
-                    return true;
-                }}
-            }}
-        }}
-        return false;
-    }})()
-    """
-    try:
-        return bool(sb.execute_script(js))
-    except Exception:
-        return False
 
 
 def inject_discord_token(sb, token: str):
@@ -248,14 +233,10 @@ def handle_discord_oauth(sb):
     print("[*] 检测到 Discord 授权页面，等待界面加载并滚动权限列表...")
     sb.sleep(5)
 
-    # 滚动权限框到底部，并尝试点击授权按钮
     auth_texts = ["Authorize", "授权", "批准", "Allow", "允许", "Continue", "继续"]
     clicked = click_by_text(sb, auth_texts, timeout=20, require_enabled=True, auto_scroll=True)
-
     if not clicked:
-        btns = get_visible_buttons_info(sb)
-        print(f"[!] 未能点击授权按钮，当前页面可见按钮: {btns}")
-        raise RuntimeError("卡在 Discord OAuth2 授权页面，未能找到可点击的授权按钮（请查看截图）")
+        raise RuntimeError("卡在 Discord OAuth2 授权页面，未能找到可点击的授权按钮")
 
     print("[*] 已点击授权按钮，等待回调跳转回 codnex.xyz...")
     for _ in range(20):
@@ -266,32 +247,74 @@ def handle_discord_oauth(sb):
             return True
 
     curr = sb.get_current_url()
-    print(f"[!] 等待回调超时，当前页面仍停留在: {curr}")
     if "discord.com" in curr:
-        raise RuntimeError("点击授权后未能跳回 codnex.xyz（可能触发了验证或授权未生效，请查看截图）")
+        raise RuntimeError(f"点击授权后未能跳回 codnex.xyz，当前停留在: {curr}")
     return True
 
 
-def handle_cf_turnstile(sb):
-    """等待并尝试触发 Cloudflare Turnstile 验证，直到 Start Renewal 按钮解锁"""
-    print("[*] 等待 Cloudflare Security Check 验证完成...")
+def wait_for_cf_turnstile(sb) -> bool:
+    """真正等待 Cloudflare Turnstile 生成 Token，期间按需触发点击"""
+    print("[*] 等待 Cloudflare Security Check 生成验证 Token...")
     sb.sleep(5)
-    for attempt in range(1, 9):
-        if is_button_enabled(sb, "Start Renewal"):
-            print("[+] Cloudflare 验证已通过（Start Renewal 按钮已解锁）！")
+
+    for attempt in range(1, 13):
+        token_len = get_cf_turnstile_token_len(sb)
+        if token_len > 20:
+            print(f"[+] Cloudflare Turnstile 验证已真正通过！(Token 长度: {token_len})")
             return True
 
-        print(f"[*] 第 {attempt} 次尝试触发 CF Turnstile 验证...")
+        print(f"[*] 第 {attempt}/12 次检查 CF Turnstile (当前 Token 长度: {token_len})，尝试触发点击...")
         try:
             sb.uc_gui_click_captcha()
         except Exception as e:
             print(f"[!] uc_gui_click_captcha 提示: {e}")
 
         sb.sleep(5)
-        if is_button_enabled(sb, "Start Renewal"):
-            print("[+] Cloudflare 验证已通过（Start Renewal 按钮已解锁）！")
+        token_len = get_cf_turnstile_token_len(sb)
+        if token_len > 20:
+            print(f"[+] Cloudflare Turnstile 验证已真正通过！(Token 长度: {token_len})")
             return True
+
     return False
+
+
+def monitor_renewal_progress(sb, max_wait: int = 45):
+    """点击 Start Renewal 后持续监控 45 秒，应对约 30 秒的验证流程或二次确认按钮"""
+    print(f"[*] 已点击 Start Renewal，开始监控续期进度（最长等待 {max_wait} 秒）...")
+    last_snapshot = ""
+    start_ts = time.time()
+
+    while time.time() - start_ts < max_wait:
+        sb.sleep(3)
+        elapsed = int(time.time() - start_ts)
+        text = get_clean_text(sb)
+        lower_text = text.lower()
+
+        # 如果出现了第二步确认按钮，自动点击
+        if click_by_text(
+            sb,
+            ["Complete Renewal", "Confirm Renewal", "Finish Renewal", "Claim", "Verify"],
+            timeout=1,
+            require_enabled=True
+        ):
+            print(f"[+] ({elapsed}s) 已自动点击后续确认按钮！")
+            sb.sleep(5)
+            continue
+
+        # 检测是否已经提示成功或自动跳转
+        if any(k in lower_text for k in ["renewal complete", "successfully renewed", "renewed successfully", "next renewal in"]):
+            print(f"[+] ({elapsed}s) 检测到续期成功提示！")
+            return
+
+        # 仅在关键状态文字变化时打印，避免刷屏
+        key_lines = [
+            ln.strip() for ln in text.splitlines()
+            if ln.strip() and any(w in ln.lower() for w in ["renew", "verif", "second", "streak", "complete", "success", "error", "fail", "wait"])
+        ]
+        snapshot = " | ".join(key_lines[:5])
+        if snapshot and snapshot != last_snapshot:
+            print(f"[*] ({elapsed}s) 当前状态: {snapshot}")
+            last_snapshot = snapshot
 
 
 def main():
@@ -309,7 +332,7 @@ def main():
         verify_proxy(LOCAL_PROXY_PORT)
         proxy_str = f"127.0.0.1:{LOCAL_PROXY_PORT}"
 
-        with SB(uc=True, xvfb=True, proxy=proxy_str, locale_code="zh-CN") as sb:
+        with SB(uc=True, xvfb=True, proxy=proxy_str, locale_code="en-US") as sb:
             try:
                 # 2. 登录 Discord
                 inject_discord_token(sb, DISCORD_TOKEN)
@@ -334,39 +357,45 @@ def main():
                 print(f"[*] 授权流程后当前页面: {sb.get_current_url()}")
                 sb.sleep(3)
 
-                # 4. 跳转到指定续期页面
+                # 4. 进入续期页面
                 print(f"[*] 正在进入续期页面: {RENEWAL_URL}")
                 sb.uc_open_with_reconnect(RENEWAL_URL, reconnect_time=5)
                 sb.sleep(5)
 
                 actual_url = sb.get_current_url()
                 print(f"[*] 实际加载页面 URL: {actual_url}")
-                body_check = sb.get_text("body")
+                body_check = get_clean_text(sb)
                 if "/renewal" not in actual_url or "HTTP 401" in body_check or "Hosting Service Not Found" in body_check:
-                    raise RuntimeError(f"站点未登录成功（当前页面返回未授权或重定向）: {actual_url}")
+                    raise RuntimeError(f"站点未登录成功或服务异常: {actual_url}")
 
-                # 5. 等待 CF 验证通过
-                handle_cf_turnstile(sb)
+                # 5. 检查是否处于可续期状态并等待 CF Turnstile 真正通过
+                if "Start Renewal" in body_check:
+                    cf_ok = wait_for_cf_turnstile(sb)
+                    if not cf_ok:
+                        raise RuntimeError("Cloudflare Turnstile 在 12 次尝试后仍未生成有效 Token（请查看截图）")
 
-                # 6. 点击 Start Renewal
-                if click_by_text(sb, ["Start Renewal"], timeout=15, require_enabled=True):
-                    print("[+] 已点击 Start Renewal！等待服务器响应...")
-                    sb.sleep(10)
+                    # 6. 点击 Start Renewal 并监控 30~45 秒验证过程
+                    if click_by_text(sb, ["Start Renewal"], timeout=15, require_enabled=True):
+                        monitor_renewal_progress(sb, max_wait=45)
+                    else:
+                        raise RuntimeError("CF Token 已生成，但 Start Renewal 按钮仍不可点击")
                 else:
-                    print("[!] 未发现可点击的 Start Renewal 按钮（可能未到续期窗口、已续期或 CF 未通过）")
+                    print("[*] 当前页面未显示 Start Renewal（可能暂未进入续期窗口或已续期）")
 
-                # 7. 刷新页面验证剩余时间
-                print("[*] 刷新页面检查最新续期状态与剩余时间...")
-                sb.refresh()
-                sb.sleep(5)
+                # 7. 跳转到 Overview 总览页查看最新 Streak 与 Next Renewal 剩余时间
+                print(f"[*] 正在前往总览页核验剩余时间: {OVERVIEW_URL}")
+                sb.open(OVERVIEW_URL)
+                sb.sleep(6)
 
-                body_text = sb.get_text("body")
-                print("================ 页面状态摘要 ================")
-                for line in body_text.splitlines():
+                overview_text = get_clean_text(sb)
+                print("================ 总览页续期状态 ================")
+                for line in overview_text.splitlines():
                     line = line.strip()
-                    if any(k in line.lower() for k in ["renew", "streak", "day", "hour", "remaining", "expire", "ready", "next", "cooldown"]):
+                    if line and any(k in line.lower() for k in [
+                        "streak", "week", "renewal", "next renewal", "window", "badge", "day", "hour", "2026", "2027"
+                    ]):
                         print(f"  > {line}")
-                print("==============================================")
+                print("================================================")
 
             finally:
                 try:
