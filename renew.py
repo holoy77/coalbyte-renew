@@ -84,6 +84,27 @@ def setup_and_start_singbox(hy2_uri: str):
     return proc
 
 
+def click_xpath(sb, xpath: str, timeout: int = 15) -> bool:
+    """使用原生 Selenium XPath 查找并点击可见元素，避免 CSS 选择器解析错误"""
+    end_time = time.time() + timeout
+    while time.time() < end_time:
+        elements = sb.driver.find_elements("xpath", xpath)
+        for el in elements:
+            try:
+                if el.is_displayed():
+                    sb.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", el)
+                    time.sleep(0.5)
+                    try:
+                        el.click()
+                    except Exception:
+                        sb.driver.execute_script("arguments[0].click();", el)
+                    return True
+            except Exception:
+                continue
+        time.sleep(1)
+    return False
+
+
 def inject_discord_token(sb, token: str):
     """在 Discord 域下注入 Token 并验证是否进入 @me"""
     print("[*] 正在打开 Discord 登录页...")
@@ -154,22 +175,21 @@ def main():
                 sb.uc_open_with_reconnect(TARGET_HOME, reconnect_time=4)
                 sb.sleep(4)
 
-                login_xpath = '//*[contains(text(), "Login with Discord") or contains(text(), "Get Started with Discord")]'
-                if sb.is_element_visible(login_xpath):
-                    print("[*] 点击 Login with Discord...")
-                    sb.click(login_xpath)
+                login_xpath = '//a[contains(., "Login with Discord")] | //button[contains(., "Login with Discord")]'
+                if click_xpath(sb, login_xpath, timeout=10):
+                    print("[+] 已点击 Login with Discord，等待跳转...")
                     sb.sleep(6)
 
                     # 如果跳转到 Discord OAuth2 授权确认页
                     if "discord.com" in sb.get_current_url():
                         print("[*] 检测到 Discord 授权页面，等待并点击授权按钮...")
                         sb.sleep(3)
-                        sb.execute_script("window.scrollTo(0, document.body.scrollHeight);")
-                        sb.sleep(1)
-                        auth_btn = '//button[@type="submit" or contains(., "Authorize") or contains(., "授权")]'
-                        if sb.is_element_visible(auth_btn):
-                            sb.click(auth_btn)
+                        auth_xpath = '//button[@type="submit"] | //button[contains(., "Authorize")] | //button[contains(., "授权")]'
+                        if click_xpath(sb, auth_xpath, timeout=10):
+                            print("[+] 已点击 Discord 授权按钮，等待跳回...")
                             sb.sleep(6)
+                else:
+                    print("[*] 未发现 Login with Discord 按钮，可能已处于登录状态")
 
                 print(f"[*] 授权流程后当前页面: {sb.get_current_url()}")
 
@@ -188,9 +208,7 @@ def main():
 
                 # 5. 检查并点击 Start Renewal
                 btn_xpath = '//button[contains(., "Start Renewal")]'
-                if sb.is_element_visible(btn_xpath):
-                    print("[*] 点击 Start Renewal 按钮...")
-                    sb.click(btn_xpath)
+                if click_xpath(sb, btn_xpath, timeout=15):
                     print("[+] 已点击 Start Renewal！等待服务器响应...")
                     sb.sleep(8)
                 else:
