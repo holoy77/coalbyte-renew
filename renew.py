@@ -104,8 +104,52 @@ def verify_proxy(port: int):
         raise RuntimeError(f"sing-box 代理测试失败，无法访问外网: {e}")
 
 
-def click_by_text(sb, texts: list, timeout: int = 15, require_enabled: bool = False) -> bool:
-    """使用 IIFE JS 按文本查找可见按钮/链接并点击（兼容 CDP Runtime.evaluate）"""
+def scroll_all_containers(sb):
+    """滚动页面及所有内部滚动容器到底部（用于解锁 Discord OAuth2 授权按钮）"""
+    js = """
+    (() => {
+        window.scrollTo(0, document.body.scrollHeight);
+        const all = document.querySelectorAll('*');
+        for (const el of all) {
+            if (el.scrollHeight > el.clientHeight + 5) {
+                el.scrollTop = el.scrollHeight;
+            }
+        }
+        return true;
+    })()
+    """
+    try:
+        sb.execute_script(js)
+    except Exception:
+        pass
+
+
+def get_visible_buttons_info(sb) -> list:
+    """获取当前页面所有可见按钮的文本与禁用状态，便于排查"""
+    js = """
+    (() => {
+        const res = [];
+        const els = Array.from(document.querySelectorAll('a, button, [role="button"]'));
+        for (const el of els) {
+            const rect = el.getBoundingClientRect();
+            const text = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ');
+            if (rect.width > 0 && rect.height > 0 && text) {
+                const isDisabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true';
+                res.push(`${text} [disabled=${isDisabled}]`);
+            }
+        }
+        return JSON.stringify(res);
+    })()
+    """
+    try:
+        raw = sb.execute_script(js)
+        return json.loads(raw) if raw else []
+    except Exception:
+        return []
+
+
+def click_by_text(sb, texts: list, timeout: int = 15, require_enabled: bool = False, auto_scroll: bool = False) -> bool:
+    """使用 IIFE JS 按文本查找可见按钮/链接并点击"""
     end_time = time.time() + timeout
     targets_json = json.dumps(texts, ensure_ascii=False)
     req_enabled_js = "true" if require_enabled else "false"
@@ -133,6 +177,8 @@ def click_by_text(sb, texts: list, timeout: int = 15, require_enabled: bool = Fa
     }})()
     """
     while time.time() < end_time:
+        if auto_scroll:
+            scroll_all_containers(sb)
         try:
             clicked = sb.execute_script(js)
             if clicked:
@@ -197,6 +243,35 @@ def inject_discord_token(sb, token: str):
     print("[+] Discord 账号登录成功！")
 
 
+def handle_discord_oauth(sb):
+    """处理 Discord OAuth2 授权页面并等待跳回 codnex.xyz"""
+    print("[*] 检测到 Discord 授权页面，等待界面加载并滚动权限列表...")
+    sb.sleep(5)
+
+    # 滚动权限框到底部，并尝试点击授权按钮
+    auth_texts = ["Authorize", "授权", "批准", "Allow", "允许", "Continue", "继续"]
+    clicked = click_by_text(sb, auth_texts, timeout=20, require_enabled=True, auto_scroll=True)
+
+    if not clicked:
+        btns = get_visible_buttons_info(sb)
+        print(f"[!] 未能点击授权按钮，当前页面可见按钮: {btns}")
+        raise RuntimeError("卡在 Discord OAuth2 授权页面，未能找到可点击的授权按钮（请查看截图）")
+
+    print("[*] 已点击授权按钮，等待回调跳转回 codnex.xyz...")
+    for _ in range(20):
+        sb.sleep(1)
+        curr = sb.get_current_url()
+        if "codnex.xyz" in curr and "/api/auth/" not in curr:
+            print(f"[+] 成功跳转回站点: {curr}")
+            return True
+
+    curr = sb.get_current_url()
+    print(f"[!] 等待回调超时，当前页面仍停留在: {curr}")
+    if "discord.com" in curr:
+        raise RuntimeError("点击授权后未能跳回 codnex.xyz（可能触发了验证或授权未生效，请查看截图）")
+    return True
+
+
 def handle_cf_turnstile(sb):
     """等待并尝试触发 Cloudflare Turnstile 验证，直到 Start Renewal 按钮解锁"""
     print("[*] 等待 Cloudflare Security Check 验证完成...")
@@ -246,19 +321,18 @@ def main():
 
                 if click_by_text(sb, ["Login with Discord", "Get Started with Discord"], timeout=10):
                     print("[*] 已触发 Discord 登录，等待跳转...")
-                    sb.sleep(6)
+                    for _ in range(12):
+                        sb.sleep(1)
+                        if "discord.com" in sb.get_current_url():
+                            break
 
-                    # 如果跳转到 Discord OAuth2 授权确认页
                     if "discord.com" in sb.get_current_url():
-                        print("[*] 检测到 Discord 授权页面，等待并点击授权按钮...")
-                        sb.sleep(4)
-                        if click_by_text(sb, ["Authorize", "授权"], timeout=15, require_enabled=True):
-                            print("[*] 已点击授权按钮，等待跳回站点...")
-                            sb.sleep(8)
+                        handle_discord_oauth(sb)
                 else:
                     print("[*] 首页未发现 Login with Discord 按钮，可能已处于登录状态")
 
                 print(f"[*] 授权流程后当前页面: {sb.get_current_url()}")
+                sb.sleep(3)
 
                 # 4. 跳转到指定续期页面
                 print(f"[*] 正在进入续期页面: {RENEWAL_URL}")
