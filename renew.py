@@ -84,24 +84,61 @@ def setup_and_start_singbox(hy2_uri: str):
     return proc
 
 
-def click_xpath(sb, xpath: str, timeout: int = 15) -> bool:
-    """使用原生 Selenium XPath 查找并点击可见元素，避免 CSS 选择器解析错误"""
+def verify_proxy(port: int):
+    """验证 sing-box 本地代理是否能正常转发外网流量（隐藏真实 IP）"""
+    print("[*] 正在测试 sing-box 代理连通性...")
+    proxy_url = f"http://127.0.0.1:{port}"
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+    )
+    try:
+        req = urllib.request.Request(
+            "https://ipinfo.io/json",
+            headers={"User-Agent": "curl/8.0"}
+        )
+        with opener.open(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            ip = data.get("ip", "")
+            parts = ip.split(".")
+            masked_ip = f"{parts[0]}.{parts[1]}.*.*" if len(parts) == 4 else "***"
+            country = data.get("country", "Unknown")
+            print(f"[+] sing-box 代理可用！出口地区: {country} | 脱敏 IP: {masked_ip}")
+    except Exception as e:
+        raise RuntimeError(f"sing-box 代理测试失败，无法访问外网: {e}")
+
+
+def click_by_text(sb, texts: list, timeout: int = 15, require_enabled: bool = False) -> bool:
+    """使用原生 sb.execute_script 按文本查找可见按钮/链接并点击"""
     end_time = time.time() + timeout
+    js = """
+    const targets = arguments[0];
+    const requireEnabled = arguments[1];
+    const els = Array.from(document.querySelectorAll('a, button, [role="button"]'));
+    for (const target of targets) {
+        for (const el of els) {
+            const text = (el.innerText || el.textContent || '').trim();
+            if (text.toLowerCase().includes(target.toLowerCase())) {
+                const rect = el.getBoundingClientRect();
+                const isDisabled = el.disabled || el.getAttribute('aria-disabled') === 'true';
+                if (rect.width > 0 && rect.height > 0 && (!requireEnabled || !isDisabled)) {
+                    el.scrollIntoView({block: 'center'});
+                    el.click();
+                    return text;
+                }
+            }
+        }
+    }
+    return null;
+    """
     while time.time() < end_time:
-        elements = sb.driver.find_elements("xpath", xpath)
-        for el in elements:
-            try:
-                if el.is_displayed():
-                    sb.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", el)
-                    time.sleep(0.5)
-                    try:
-                        el.click()
-                    except Exception:
-                        sb.driver.execute_script("arguments[0].click();", el)
-                    return True
-            except Exception:
-                continue
-        time.sleep(1)
+        try:
+            clicked = sb.execute_script(js, texts, require_enabled)
+            if clicked:
+                print(f"[+] 成功点击元素: {clicked}")
+                return True
+        except Exception as e:
+            print(f"[!] 元素定位重试中: {e}")
+        sb.sleep(1)
     return False
 
 
@@ -162,38 +199,38 @@ def main():
 
     sb_proc = None
     try:
+        # 1. 启动并验证 sing-box 代理
         sb_proc = setup_and_start_singbox(HY2_URI)
+        verify_proxy(LOCAL_PROXY_PORT)
         proxy_str = f"127.0.0.1:{LOCAL_PROXY_PORT}"
 
         with SB(uc=True, xvfb=True, proxy=proxy_str, locale_code="zh-CN") as sb:
             try:
-                # 1. 先登录 Discord 并确认成功
+                # 2. 登录 Discord
                 inject_discord_token(sb, DISCORD_TOKEN)
 
-                # 2. 访问 Code Nexus 首页并点击 Login with Discord
+                # 3. 访问 Code Nexus 首页并点击 Login with Discord
                 print(f"[*] 访问 {TARGET_HOME}")
-                sb.uc_open_with_reconnect(TARGET_HOME, reconnect_time=4)
+                sb.open(TARGET_HOME)
                 sb.sleep(4)
 
-                login_xpath = '//a[contains(., "Login with Discord")] | //button[contains(., "Login with Discord")]'
-                if click_xpath(sb, login_xpath, timeout=10):
-                    print("[+] 已点击 Login with Discord，等待跳转...")
+                if click_by_text(sb, ["Login with Discord", "Get Started with Discord"], timeout=10):
+                    print("[*] 已触发 Discord 登录，等待页面跳转...")
                     sb.sleep(6)
 
                     # 如果跳转到 Discord OAuth2 授权确认页
                     if "discord.com" in sb.get_current_url():
                         print("[*] 检测到 Discord 授权页面，等待并点击授权按钮...")
                         sb.sleep(3)
-                        auth_xpath = '//button[@type="submit"] | //button[contains(., "Authorize")] | //button[contains(., "授权")]'
-                        if click_xpath(sb, auth_xpath, timeout=10):
-                            print("[+] 已点击 Discord 授权按钮，等待跳回...")
+                        if click_by_text(sb, ["Authorize", "授权"], timeout=12):
+                            print("[*] 已点击授权按钮，等待跳回站点...")
                             sb.sleep(6)
                 else:
-                    print("[*] 未发现 Login with Discord 按钮，可能已处于登录状态")
+                    print("[*] 首页未发现 Login with Discord 按钮，可能已处于登录状态")
 
                 print(f"[*] 授权流程后当前页面: {sb.get_current_url()}")
 
-                # 3. 跳转到指定续期页面
+                # 4. 跳转到指定续期页面
                 print(f"[*] 正在进入续期页面: {RENEWAL_URL}")
                 sb.uc_open_with_reconnect(RENEWAL_URL, reconnect_time=5)
                 sb.sleep(5)
@@ -203,18 +240,17 @@ def main():
                 if "/renewal" not in actual_url:
                     raise RuntimeError(f"未能进入续期页，被重定向到了: {actual_url}")
 
-                # 4. 等待 CF 验证通过
+                # 5. 等待 CF 验证通过
                 handle_cf_turnstile(sb)
 
-                # 5. 检查并点击 Start Renewal
-                btn_xpath = '//button[contains(., "Start Renewal")]'
-                if click_xpath(sb, btn_xpath, timeout=15):
+                # 6. 点击 Start Renewal
+                if click_by_text(sb, ["Start Renewal"], timeout=15, require_enabled=True):
                     print("[+] 已点击 Start Renewal！等待服务器响应...")
                     sb.sleep(8)
                 else:
-                    print("[!] 未发现 Start Renewal 按钮（可能当前未到续期窗口或已续期），输出当前页面状态：")
+                    print("[!] 未发现可点击的 Start Renewal 按钮（可能未到续期窗口、已续期或 CF 未通过）")
 
-                # 6. 刷新页面验证剩余时间
+                # 7. 刷新页面验证剩余时间
                 print("[*] 刷新页面检查最新续期状态与剩余时间...")
                 sb.refresh()
                 sb.sleep(5)
