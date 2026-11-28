@@ -2,7 +2,8 @@ name: Codnex Auto Renewal
 
 on:
   schedule:
-    - cron: '0 2 * * *'
+    # 每 5 天的 UTC 03:37（北京时间 11:37）运行一次，避开整点高峰
+    - cron: '37 3 */5 * *'
   workflow_dispatch:
 
 jobs:
