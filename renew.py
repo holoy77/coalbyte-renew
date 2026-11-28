@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import json
 import time
@@ -260,10 +261,10 @@ def wait_for_cf_turnstile(sb) -> bool:
     for attempt in range(1, 13):
         token_len = get_cf_turnstile_token_len(sb)
         if token_len > 20:
-            print(f"[+] Cloudflare Turnstile 验证已真正通过！(Token 长度: {token_len})")
+            print(f"[+] Cloudflare Turnstile 验证已通过！(Token 长度: {token_len})")
             return True
 
-        print(f"[*] 第 {attempt}/12 次检查 CF Turnstile (当前 Token 长度: {token_len})，尝试触发点击...")
+        print(f"[*] 第 {attempt}/12 次检查 CF Turnstile (Token 长度: {token_len})，尝试触发点击...")
         try:
             sb.uc_gui_click_captcha()
         except Exception as e:
@@ -272,49 +273,108 @@ def wait_for_cf_turnstile(sb) -> bool:
         sb.sleep(5)
         token_len = get_cf_turnstile_token_len(sb)
         if token_len > 20:
-            print(f"[+] Cloudflare Turnstile 验证已真正通过！(Token 长度: {token_len})")
+            print(f"[+] Cloudflare Turnstile 验证已通过！(Token 长度: {token_len})")
             return True
 
     return False
 
 
-def monitor_renewal_progress(sb, max_wait: int = 45):
-    """点击 Start Renewal 后持续监控 45 秒，应对约 30 秒的验证流程或二次确认按钮"""
-    print(f"[*] 已点击 Start Renewal，开始监控续期进度（最长等待 {max_wait} 秒）...")
-    last_snapshot = ""
+def is_renewal_locked(text: str) -> bool:
+    """判断是否已处于续期锁定（续期成功或未到续期时间）"""
+    lower = text.lower()
+    return (
+        "renewal locked" in lower
+        or "renewal opens in" in lower
+        or "next window opens" in lower
+    )
+
+
+def wait_active_verification(sb, max_wait: int = 65) -> bool:
+    """
+    静默等待 Active Renewal Verification 30 秒进度条走完（不刷新、不误点），
+    直到页面变为 Renewal Locked / Renewal opens in。
+    """
+    print(f"[*] 正在等待 Active Renewal Verification 进度条完成（最长 {max_wait} 秒，期间保持页面不刷新）...")
     start_ts = time.time()
+    last_log = ""
 
     while time.time() - start_ts < max_wait:
         sb.sleep(3)
         elapsed = int(time.time() - start_ts)
         text = get_clean_text(sb)
-        lower_text = text.lower()
+        lower = text.lower()
 
-        # 如果出现了第二步确认按钮，自动点击
-        if click_by_text(
-            sb,
-            ["Complete Renewal", "Confirm Renewal", "Finish Renewal", "Claim", "Verify"],
-            timeout=1,
-            require_enabled=True
-        ):
-            print(f"[+] ({elapsed}s) 已自动点击后续确认按钮！")
+        if is_renewal_locked(text):
+            print(f"[+] ({elapsed}s) 续期完成！页面已切换为 Renewal Locked！")
+            return True
+
+        # 如果弹出倒计时未结束提示，说明需要返回重试
+        if "timer hasn't finished" in lower or "wait for the countdown" in lower:
+            print(f"[!] ({elapsed}s) 检测到倒计时未归零提示，等待倒计时结束后重试...")
+            return False
+
+        # 提取进度百分比并打印
+        pct_match = re.search(r"(\d{1,3}%)", text)
+        if "active renewal verification" in lower or "finalizing renewal" in lower or pct_match:
+            pct = pct_match.group(1) if pct_match else "进行中"
+            msg = f"Active Renewal Verification ({pct})"
+            if msg != last_log:
+                print(f"[*] ({elapsed}s) {msg}")
+                last_log = msg
+        elif elapsed >= 10 and "start renewal" in lower:
+            # 超过 10 秒仍在初始页且未进入进度条
+            print(f"[!] ({elapsed}s) 页面仍停留在 Start Renewal，未进入验证进度条")
+            return False
+
+    return is_renewal_locked(get_clean_text(sb))
+
+
+def execute_renewal_flow(sb) -> bool:
+    """执行续期流程（含倒计时拦截自动等待重试与 30 秒进度条监控）"""
+    for round_idx in range(1, 4):
+        body = get_clean_text(sb)
+        if is_renewal_locked(body):
+            print("[+] 当前服务器已处于 Renewal Locked（无需续期或已续期成功）！")
+            return True
+
+        print(f"[*] ===== 第 {round_idx}/3 轮续期尝试 =====")
+        cf_ok = wait_for_cf_turnstile(sb)
+        if not cf_ok:
+            raise RuntimeError("Cloudflare Turnstile 验证未能生成有效 Token")
+
+        # 留出 2 秒缓冲再点击 Start Renewal
+        sb.sleep(2)
+        if not click_by_text(sb, ["Start Renewal"], timeout=15, require_enabled=True):
+            raise RuntimeError("CF Token 已通过，但未能点击 Start Renewal 按钮")
+
+        # 监控 30 秒进度条
+        if wait_active_verification(sb, max_wait=65):
+            return True
+
+        # 如果本轮因倒计时拦截失败，等待 32 秒后刷新页面再试
+        if round_idx < 3:
+            print("[*] 等待 32 秒让服务器倒计时完全归零后重新尝试...")
+            sb.sleep(32)
+            sb.refresh()
             sb.sleep(5)
-            continue
 
-        # 检测是否已经提示成功或自动跳转
-        if any(k in lower_text for k in ["renewal complete", "successfully renewed", "renewed successfully", "next renewal in"]):
-            print(f"[+] ({elapsed}s) 检测到续期成功提示！")
-            return
+    return is_renewal_locked(get_clean_text(sb))
 
-        # 仅在关键状态文字变化时打印，避免刷屏
-        key_lines = [
-            ln.strip() for ln in text.splitlines()
-            if ln.strip() and any(w in ln.lower() for w in ["renew", "verif", "second", "streak", "complete", "success", "error", "fail", "wait"])
-        ]
-        snapshot = " | ".join(key_lines[:5])
-        if snapshot and snapshot != last_snapshot:
-            print(f"[*] ({elapsed}s) 当前状态: {snapshot}")
-            last_snapshot = snapshot
+
+def print_status_summary(title: str, text: str):
+    """提取并打印续期关键信息"""
+    print(f"================ {title} ================")
+    keywords = [
+        "renewal locked", "renewal opens in", "next window opens", "safe file deadline",
+        "unlocks", "streak", "week", "renewal window", "next renewal", "days elapsed"
+    ]
+    printed = set()
+    for line in text.splitlines():
+        line = line.strip()
+        if line and line not in printed and any(k in line.lower() for k in keywords):
+            print(f"  > {line}")
+            printed.add(line)
+    print("================================================")
 
 
 def main():
@@ -368,34 +428,24 @@ def main():
                 if "/renewal" not in actual_url or "HTTP 401" in body_check or "Hosting Service Not Found" in body_check:
                     raise RuntimeError(f"站点未登录成功或服务异常: {actual_url}")
 
-                # 5. 检查是否处于可续期状态并等待 CF Turnstile 真正通过
-                if "Start Renewal" in body_check:
-                    cf_ok = wait_for_cf_turnstile(sb)
-                    if not cf_ok:
-                        raise RuntimeError("Cloudflare Turnstile 在 12 次尝试后仍未生成有效 Token（请查看截图）")
-
-                    # 6. 点击 Start Renewal 并监控 30~45 秒验证过程
-                    if click_by_text(sb, ["Start Renewal"], timeout=15, require_enabled=True):
-                        monitor_renewal_progress(sb, max_wait=45)
-                    else:
-                        raise RuntimeError("CF Token 已生成，但 Start Renewal 按钮仍不可点击")
+                # 5. 检查续期状态或执行续期
+                if is_renewal_locked(body_check):
+                    print("[+] 当前已处于续期锁定状态（已续期/未到续期窗口）")
+                    print_status_summary("续期页状态", body_check)
+                elif "Start Renewal" in body_check:
+                    ok = execute_renewal_flow(sb)
+                    print_status_summary("续期后页面状态", get_clean_text(sb))
+                    if not ok:
+                        raise RuntimeError("3 轮尝试后仍未进入 Renewal Locked 状态，请查看截图排查")
                 else:
-                    print("[*] 当前页面未显示 Start Renewal（可能暂未进入续期窗口或已续期）")
+                    print("[!] 未检测到 Start Renewal 或 Renewal Locked，打印页面摘要：")
+                    print_status_summary("当前页面状态", body_check)
 
-                # 7. 跳转到 Overview 总览页查看最新 Streak 与 Next Renewal 剩余时间
+                # 6. 前往总览页核验最终 Streak 与 Next Renewal 剩余时间
                 print(f"[*] 正在前往总览页核验剩余时间: {OVERVIEW_URL}")
                 sb.open(OVERVIEW_URL)
                 sb.sleep(6)
-
-                overview_text = get_clean_text(sb)
-                print("================ 总览页续期状态 ================")
-                for line in overview_text.splitlines():
-                    line = line.strip()
-                    if line and any(k in line.lower() for k in [
-                        "streak", "week", "renewal", "next renewal", "window", "badge", "day", "hour", "2026", "2027"
-                    ]):
-                        print(f"  > {line}")
-                print("================================================")
+                print_status_summary("总览页续期状态", get_clean_text(sb))
 
             finally:
                 try:
