@@ -85,7 +85,7 @@ def setup_and_start_singbox(hy2_uri: str):
 
 
 def verify_proxy(port: int):
-    """验证 sing-box 本地代理是否能正常转发外网流量（隐藏真实 IP）"""
+    """验证 sing-box 本地代理连通性（不输出 IP）"""
     print("[*] 正在测试 sing-box 代理连通性...")
     proxy_url = f"http://127.0.0.1:{port}"
     opener = urllib.request.build_opener(
@@ -98,41 +98,43 @@ def verify_proxy(port: int):
         )
         with opener.open(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            ip = data.get("ip", "")
-            parts = ip.split(".")
-            masked_ip = f"{parts[0]}.{parts[1]}.*.*" if len(parts) == 4 else "***"
             country = data.get("country", "Unknown")
-            print(f"[+] sing-box 代理可用！出口地区: {country} | 脱敏 IP: {masked_ip}")
+            print(f"[+] sing-box 代理可用！出口地区: {country}")
     except Exception as e:
         raise RuntimeError(f"sing-box 代理测试失败，无法访问外网: {e}")
 
 
 def click_by_text(sb, texts: list, timeout: int = 15, require_enabled: bool = False) -> bool:
-    """使用原生 sb.execute_script 按文本查找可见按钮/链接并点击"""
+    """使用 IIFE JS 按文本查找可见按钮/链接并点击（兼容 CDP Runtime.evaluate）"""
     end_time = time.time() + timeout
-    js = """
-    const targets = arguments[0];
-    const requireEnabled = arguments[1];
-    const els = Array.from(document.querySelectorAll('a, button, [role="button"]'));
-    for (const target of targets) {
-        for (const el of els) {
-            const text = (el.innerText || el.textContent || '').trim();
-            if (text.toLowerCase().includes(target.toLowerCase())) {
-                const rect = el.getBoundingClientRect();
-                const isDisabled = el.disabled || el.getAttribute('aria-disabled') === 'true';
-                if (rect.width > 0 && rect.height > 0 && (!requireEnabled || !isDisabled)) {
-                    el.scrollIntoView({block: 'center'});
-                    el.click();
-                    return text;
-                }
-            }
-        }
-    }
-    return null;
+    targets_json = json.dumps(texts, ensure_ascii=False)
+    req_enabled_js = "true" if require_enabled else "false"
+    js = f"""
+    (() => {{
+        const targets = {targets_json};
+        const requireEnabled = {req_enabled_js};
+        const els = Array.from(document.querySelectorAll('a, button, [role="button"]'));
+        for (const target of targets) {{
+            for (const el of els) {{
+                const text = (el.innerText || el.textContent || '').trim();
+                if (text.toLowerCase().includes(target.toLowerCase())) {{
+                    const rect = el.getBoundingClientRect();
+                    const style = window.getComputedStyle(el);
+                    const isDisabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true' || style.pointerEvents === 'none';
+                    if (rect.width > 0 && rect.height > 0 && (!requireEnabled || !isDisabled)) {{
+                        el.scrollIntoView({{block: 'center'}});
+                        el.click();
+                        return text;
+                    }}
+                }}
+            }}
+        }}
+        return "";
+    }})()
     """
     while time.time() < end_time:
         try:
-            clicked = sb.execute_script(js, texts, require_enabled)
+            clicked = sb.execute_script(js)
             if clicked:
                 print(f"[+] 成功点击元素: {clicked}")
                 return True
@@ -140,6 +142,32 @@ def click_by_text(sb, texts: list, timeout: int = 15, require_enabled: bool = Fa
             print(f"[!] 元素定位重试中: {e}")
         sb.sleep(1)
     return False
+
+
+def is_button_enabled(sb, target_text: str) -> bool:
+    """检查指定文本的按钮是否已解锁可点击"""
+    target_json = json.dumps(target_text, ensure_ascii=False)
+    js = f"""
+    (() => {{
+        const target = {target_json}.toLowerCase();
+        const els = Array.from(document.querySelectorAll('button, a, [role="button"]'));
+        for (const el of els) {{
+            const text = (el.innerText || el.textContent || '').trim().toLowerCase();
+            if (text.includes(target)) {{
+                const rect = el.getBoundingClientRect();
+                const isDisabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true';
+                if (rect.width > 0 && rect.height > 0 && !isDisabled) {{
+                    return true;
+                }}
+            }}
+        }}
+        return false;
+    }})()
+    """
+    try:
+        return bool(sb.execute_script(js))
+    except Exception:
+        return False
 
 
 def inject_discord_token(sb, token: str):
@@ -170,22 +198,24 @@ def inject_discord_token(sb, token: str):
 
 
 def handle_cf_turnstile(sb):
-    """等待并尝试点击 Cloudflare Turnstile 验证框"""
-    print("[*] 等待 Cloudflare Security Check 加载...")
+    """等待并尝试触发 Cloudflare Turnstile 验证，直到 Start Renewal 按钮解锁"""
+    print("[*] 等待 Cloudflare Security Check 验证完成...")
     sb.sleep(5)
-    for attempt in range(1, 7):
-        page_text = sb.get_text("body")
-        if "成功" in page_text or "Success" in page_text:
-            print("[+] Cloudflare 验证已通过！")
+    for attempt in range(1, 9):
+        if is_button_enabled(sb, "Start Renewal"):
+            print("[+] Cloudflare 验证已通过（Start Renewal 按钮已解锁）！")
             return True
 
-        print(f"[*] 第 {attempt} 次尝试触发 CF Turnstile 点击...")
+        print(f"[*] 第 {attempt} 次尝试触发 CF Turnstile 验证...")
         try:
             sb.uc_gui_click_captcha()
         except Exception as e:
             print(f"[!] uc_gui_click_captcha 提示: {e}")
 
         sb.sleep(5)
+        if is_button_enabled(sb, "Start Renewal"):
+            print("[+] Cloudflare 验证已通过（Start Renewal 按钮已解锁）！")
+            return True
     return False
 
 
@@ -215,16 +245,16 @@ def main():
                 sb.sleep(4)
 
                 if click_by_text(sb, ["Login with Discord", "Get Started with Discord"], timeout=10):
-                    print("[*] 已触发 Discord 登录，等待页面跳转...")
+                    print("[*] 已触发 Discord 登录，等待跳转...")
                     sb.sleep(6)
 
                     # 如果跳转到 Discord OAuth2 授权确认页
                     if "discord.com" in sb.get_current_url():
                         print("[*] 检测到 Discord 授权页面，等待并点击授权按钮...")
-                        sb.sleep(3)
-                        if click_by_text(sb, ["Authorize", "授权"], timeout=12):
+                        sb.sleep(4)
+                        if click_by_text(sb, ["Authorize", "授权"], timeout=15, require_enabled=True):
                             print("[*] 已点击授权按钮，等待跳回站点...")
-                            sb.sleep(6)
+                            sb.sleep(8)
                 else:
                     print("[*] 首页未发现 Login with Discord 按钮，可能已处于登录状态")
 
@@ -237,8 +267,9 @@ def main():
 
                 actual_url = sb.get_current_url()
                 print(f"[*] 实际加载页面 URL: {actual_url}")
-                if "/renewal" not in actual_url:
-                    raise RuntimeError(f"未能进入续期页，被重定向到了: {actual_url}")
+                body_check = sb.get_text("body")
+                if "/renewal" not in actual_url or "HTTP 401" in body_check or "Hosting Service Not Found" in body_check:
+                    raise RuntimeError(f"站点未登录成功（当前页面返回未授权或重定向）: {actual_url}")
 
                 # 5. 等待 CF 验证通过
                 handle_cf_turnstile(sb)
@@ -246,7 +277,7 @@ def main():
                 # 6. 点击 Start Renewal
                 if click_by_text(sb, ["Start Renewal"], timeout=15, require_enabled=True):
                     print("[+] 已点击 Start Renewal！等待服务器响应...")
-                    sb.sleep(8)
+                    sb.sleep(10)
                 else:
                     print("[!] 未发现可点击的 Start Renewal 按钮（可能未到续期窗口、已续期或 CF 未通过）")
 
