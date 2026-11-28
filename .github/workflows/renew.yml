@@ -1,34 +1,42 @@
-name: renew
+name: Codnex Auto Renewal
 
 on:
   schedule:
-    - cron: '0 0 */3 * *'
+    # 每天 UTC 时间 02:00 运行一次（可根据你的续期周期调整）
+    - cron: '0 2 * * *'
   workflow_dispatch:
-
-permissions:
-  actions: write
-  contents: read
 
 jobs:
   renew:
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
-      - name: Run renewal
-        run: python renew.py
-        env:
-          CB_SERVER_ID: ${{ secrets.CB_SERVER_ID }}
-          CB_EMAIL: ${{ secrets.CB_EMAIL }}
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-      - name: Keep only last run
-        if: always()
+          python-version: '3.11'
+
+      - name: Install dependencies & Chrome
         run: |
-          for id in $(gh api "repos/${{ github.repository }}/actions/runs?per_page=100" --jq '.workflow_runs[] | select(.id != ${{ github.run_id }}) | .id'); do
-            gh api -X DELETE "repos/${{ github.repository }}/actions/runs/$id" >/dev/null 2>&1 || true
-          done
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          pip install --upgrade pip
+          pip install seleniumbase
+
+      - name: Run Renewal Script
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          HY2_URI: ${{ secrets.HY2_URI }}
+        run: |
+          python renew.py
+
+      - name: Upload Result Screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: renewal-screenshot
+          path: renewal_result.png
+          if-no-files-found: ignore
